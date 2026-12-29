@@ -118,22 +118,28 @@ class Haystack:
         chunks = [v[i:i + chunk] for i in range(0, len(v) - chunk + 1, chunk)] or [v]
         return sum(c in hay for c in chunks) / len(chunks) >= need
 
-    def locate_refs(self, bib: list[dict]) -> list[tuple[int, str] | None]:
+    def locate_refs(self, bib: list[dict], *, article_doi: str = "") -> list[tuple[int, str] | None]:
         """(position, anchor kind) of each reference in the normalised text, or None.
 
         Anchors, in order: the reference's title (first 60 normalised chars, last occurrence), its DOI (last
-        occurrence), then its first surname followed by its year within 300 chars, searched only from 3000 chars
-        before the earliest title/DOI-anchored reference.
+        occurrence, excluding the citing article's own DOI and constrained to the reference-list region once
+        title anchors exist), then its first surname followed by its year within 300 chars, searched only from
+        3000 chars before the earliest title/DOI-anchored reference.
         """
-        out: list[tuple[int, str] | None] = []
-        for b in bib:
-            pos = None
+        article_doi_n = norm(article_doi)
+        out: list[tuple[int, str] | None] = [None] * len(bib)
+        for k, b in enumerate(bib):
             t = norm(b.get("title"))[:60]
             if len(t) >= 15 and (i := self.n.rfind(t)) >= 0:
-                pos = (i, "title")
-            elif (d := norm(b.get("doi"))) and (i := self.n.rfind(d)) >= 0:
-                pos = (i, "doi")
-            out.append(pos)
+                out[k] = (i, "title")
+        title_positions = [p[0] for p in out if p]
+        doi_floor = max(0, min(title_positions) - 3000) if title_positions else 0
+        for k, b in enumerate(bib):
+            if out[k]:
+                continue
+            d = norm(b.get("doi"))
+            if d and d != article_doi_n and (i := self.n.rfind(d, doi_floor)) >= 0:
+                out[k] = (i, "doi")
         anchored = [p[0] for p in out if p]
         start = max(0, min(anchored) - 3000) if anchored else 0
         for k, b in enumerate(bib):
@@ -330,21 +336,46 @@ def project(pid: str, raw_dir: Path) -> tuple[dict, dict]:
     rc["n"] = len(bib)
     for k in ("title", "container", "volume", "pages", "year", "doi", "authors"):
         rc[k] = {"gold": 0, "printed": 0}
-    locs = hay.locate_refs(bib)
+    locs = hay.locate_refs(bib, article_doi=doi)
+    article_doi_n = norm(doi)
     rc["anchors"] = {"title": 0, "doi": 0, "surname+year": 0}
     rc["unlocated"] = 0
+    # Sorted anchor positions let DOI verification stay inside this reference's own span
+    # rather than bleeding into a neighboring reference entry.
+    sorted_anchors = sorted({loc[0] for loc in locs if loc})
     for b, loc in zip(bib, locs):
         if loc:
             rc["anchors"][loc[1]] += 1
             win = hay.n[max(0, loc[0] - 500): loc[0] + 500]
+            # Reference-local span bounded by adjacent anchors for strict DOI matching.
+            pos = loc[0]
+            prev_anchors = [a for a in sorted_anchors if a < pos]
+            next_anchors = [a for a in sorted_anchors if a > pos]
+            lo_doi = max(0, pos - 120, prev_anchors[-1] if prev_anchors else 0)
+            hi_doi = min(len(hay.n), pos + 350, next_anchors[0] if next_anchors else len(hay.n))
+            doi_win = hay.n[lo_doi:hi_doi]
         else:
             rc["unlocated"] += 1
             win = hay.n
+            doi_win = ""
         for k in ("title", "container", "volume", "year", "doi"):
             if k not in b:
                 continue
             rc[k]["gold"] += 1
-            ok = (loc and loc[1] == "title" and k == "title") or hay.has(b[k], fuzzy=k in ("title", "container"), scope=win)
+            if k == "doi":
+                b_doi_n = norm(b[k])
+                # Never assign the citing article's own DOI to a reference, and never
+                # accept a reference DOI from whole-document or neighboring-ref spans.
+                ok = bool(
+                    b_doi_n
+                    and b_doi_n != article_doi_n
+                    and doi_win
+                    and hay.has(b[k], fuzzy=False, scope=doi_win)
+                )
+            else:
+                ok = (loc and loc[1] == "title" and k == "title") or hay.has(
+                    b[k], fuzzy=k in ("title", "container"), scope=win
+                )
             if ok:
                 rc[k]["printed"] += 1
             else:
